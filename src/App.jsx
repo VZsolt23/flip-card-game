@@ -14,16 +14,106 @@ function load() {
   return { players: [], rounds: [], started: false, mode: 'total' }
 }
 
+async function api(path, opts) {
+  const r = await fetch('/api/session' + path, opts)
+  if (!r.ok) throw new Error(String(r.status))
+  return r.json()
+}
+
+const JSON_HDR = { 'content-type': 'application/json' }
+
+function fromUrl(saved) {
+  const code = new URLSearchParams(location.search).get('s')?.trim().toUpperCase()
+  if (!code) return saved
+  history.replaceState(null, '', location.pathname)
+  if (saved.session?.code === code) return saved
+  return { players: [], rounds: [], started: false, mode: saved.mode, view: saved.view, session: { code } }
+}
+
 export default function App() {
-  const [state, setState] = useState(load)
-  const { players, rounds, started, mode } = state
+  const [state, setState] = useState(() => fromUrl(load()))
+  const [sync, setSync] = useState('ok')
+  const [retry, setRetry] = useState(0)
+  const { players, rounds, started, mode, session } = state
   const view = state.view || 'cards'
+  const isHost = !!session?.hostKey
+  const viewer = !!session && !isHost
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
   }, [state])
 
   const patch = (p) => setState((s) => ({ ...s, ...p }))
+
+  // Házigazda: minden változást feltölt a szerverre.
+  useEffect(() => {
+    if (!isHost) return
+    const t = setTimeout(() => {
+      api('/' + session.code, {
+        method: 'PUT',
+        headers: { ...JSON_HDR, 'x-host-key': session.hostKey },
+        body: JSON.stringify({ players, rounds, started }),
+      })
+        .then(() => setSync('ok'))
+        .catch((e) => {
+          setSync(e.message === '404' ? 'notfound' : 'error')
+          if (e.message !== '404') setTimeout(() => setRetry((n) => n + 1), 5000)
+        })
+    }, 300)
+    return () => clearTimeout(t)
+  }, [players, rounds, started, isHost, session?.code, session?.hostKey, retry])
+
+  // Néző: 2 másodpercenként lekérdezi az aktuális állást.
+  useEffect(() => {
+    if (!viewer) return
+    let stop = false
+    let version = -1
+    const tick = async () => {
+      try {
+        const d = await api(`/${session.code}?v=${version}`)
+        if (stop) return
+        setSync('ok')
+        if (!d.unchanged) {
+          version = d.version
+          setState((s) => ({ ...s, ...d.state }))
+        }
+      } catch (e) {
+        if (!stop) setSync(e.message === '404' ? 'notfound' : 'error')
+      }
+    }
+    tick()
+    const id = setInterval(tick, 2000)
+    return () => {
+      stop = true
+      clearInterval(id)
+    }
+  }, [viewer, session?.code])
+
+  const startSession = async () => {
+    try {
+      const d = await api('', {
+        method: 'POST',
+        headers: JSON_HDR,
+        body: JSON.stringify({ players, rounds, started }),
+      })
+      setSync('ok')
+      patch({ session: { code: d.code, hostKey: d.hostKey } })
+    } catch {
+      alert('Nem sikerült elindítani a sessiont. (Az online megosztás csak a kitelepített Netlify oldalon, vagy "netlify dev" alatt működik.)')
+    }
+  }
+
+  const joinSession = (code) =>
+    setState((s) => ({ players: [], rounds: [], started: false, mode: s.mode, view: s.view, session: { code } }))
+
+  const leaveSession = () => {
+    if (isHost) {
+      if (!confirm('Leállítod a megosztást? A játék nálad megmarad, de a csatlakozók nem látják tovább.')) return
+      patch({ session: null })
+    } else {
+      setState((s) => ({ players: [], rounds: [], started: false, mode: s.mode, view: s.view, session: null }))
+    }
+  }
 
   const totals = useMemo(() => {
     const t = {}
@@ -42,12 +132,12 @@ export default function App() {
 
   const newGame = () => {
     if (rounds.length && !confirm('Biztosan új játékot kezdesz? A jelenlegi állás elvész.')) return
-    setState({ players: [], rounds: [], started: false, mode, view })
+    setState({ players: [], rounds: [], started: false, mode, view, session })
   }
 
   const rematch = () => patch({ rounds: [] })
-  const undo = () => patch({ rounds: rounds.slice(0, -1) })
-  const deleteRound = (i) => patch({ rounds: rounds.filter((_, idx) => idx !== i) })
+  const undo = viewer ? null : () => patch({ rounds: rounds.slice(0, -1) })
+  const deleteRound = viewer ? null : (i) => patch({ rounds: rounds.filter((_, idx) => idx !== i) })
 
   return (
     <div className="app">
@@ -59,18 +149,40 @@ export default function App() {
             <p>Pontszámláló · cél: {TARGET} pont</p>
           </div>
         </div>
-        {started && (
+        {started && !viewer && (
           <button className="btn ghost" onClick={newGame}>
             Új játék
           </button>
         )}
       </header>
 
+      <SessionBar
+        session={session}
+        isHost={isHost}
+        sync={sync}
+        onStart={startSession}
+        onLeave={leaveSession}
+      />
+
       {!started ? (
-        <Setup players={players} onChange={(p) => patch({ players: p })} onStart={() => patch({ started: true })} />
+        viewer ? (
+          <WaitingCard players={players} sync={sync} />
+        ) : (
+          <>
+            <Setup players={players} onChange={(p) => patch({ players: p })} onStart={() => patch({ started: true })} />
+            {!session && <JoinCard onJoin={joinSession} />}
+          </>
+        )
       ) : (
         <>
-          {winner && <WinnerBanner winner={winner} totals={totals} onRematch={rematch} onNew={newGame} />}
+          {winner && (
+            <WinnerBanner
+              winner={winner}
+              totals={totals}
+              onRematch={viewer ? null : rematch}
+              onNew={viewer ? null : newGame}
+            />
+          )}
           <div className="seg view-seg">
             <button className={view === 'cards' ? 'on' : ''} onClick={() => patch({ view: 'cards' })}>
               Kártyák
@@ -80,13 +192,7 @@ export default function App() {
             </button>
           </div>
           {view === 'cards' ? (
-            <Scoreboard
-              players={players}
-              totals={totals}
-              rounds={rounds}
-              winner={winner}
-              onUndo={undo}
-            />
+            <Scoreboard players={players} totals={totals} rounds={rounds} winner={winner} onUndo={undo} />
           ) : (
             <ScoreTable
               players={players}
@@ -97,7 +203,7 @@ export default function App() {
               onDelete={deleteRound}
             />
           )}
-          {!(winner && !winner.tie) && (
+          {!viewer && !(winner && !winner.tie) && (
             <RoundEntry
               key={rounds.length}
               players={players}
@@ -111,6 +217,92 @@ export default function App() {
         </>
       )}
     </div>
+  )
+}
+
+function SessionBar({ session, isHost, sync, onStart, onLeave }) {
+  if (!session) {
+    return (
+      <button className="btn ghost live-start" onClick={onStart}>
+        📡 Élő session indítása (megosztás másokkal)
+      </button>
+    )
+  }
+  const link = `${location.origin}/?s=${session.code}`
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(link)
+      alert('Link kimásolva!')
+    } catch {
+      prompt('Másold ki a linket:', link)
+    }
+  }
+  const status =
+    sync === 'ok' ? { t: 'Élő', c: 'ok' } : sync === 'notfound' ? { t: 'Session nem található', c: 'bad' } : { t: 'Nincs kapcsolat…', c: 'warn' }
+  return (
+    <div className="sessionbar">
+      <span className={`status ${status.c}`}>
+        <i /> {status.t}
+      </span>
+      <div className="code-wrap">
+        <span className="muted">{isHost ? 'Session kód' : 'Csatlakozva'}</span>
+        <strong className="code">{session.code}</strong>
+      </div>
+      <div className="row tight">
+        {isHost && (
+          <button className="btn small" onClick={copy}>
+            🔗 Link másolása
+          </button>
+        )}
+        <button className="btn ghost small" onClick={onLeave}>
+          {isHost ? 'Megosztás leállítása' : 'Kilépés'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function JoinCard({ onJoin }) {
+  const [code, setCode] = useState('')
+  const submit = (e) => {
+    e.preventDefault()
+    if (code.trim()) onJoin(code.trim().toUpperCase())
+  }
+  return (
+    <form className="card" onSubmit={submit}>
+      <h2>Csatlakozás sessionhöz</h2>
+      <p className="hint">Ha valaki már indított egy élő sessiont, add meg a kódját, és követheted az állást.</p>
+      <div className="row">
+        <input
+          className="input code-input"
+          placeholder="KÓD"
+          maxLength={8}
+          value={code}
+          onChange={(e) => setCode(e.target.value.toUpperCase())}
+        />
+        <button className="btn primary" type="submit" disabled={!code.trim()}>
+          Csatlakozás
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function WaitingCard({ players, sync }) {
+  return (
+    <section className="card">
+      <h2>{sync === 'notfound' ? 'A session nem található' : 'Várakozás a játék indítására…'}</h2>
+      {players.length > 0 && (
+        <ul className="chips">
+          {players.map((p) => (
+            <li key={p.id} className="player-chip" style={{ '--c': p.color }}>
+              <span className="dot" />
+              {p.name}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   )
 }
 
@@ -176,7 +368,7 @@ function Scoreboard({ players, totals, rounds, winner, onUndo }) {
         <h2>Állás</h2>
         <div className="row tight">
           <span className="muted">{rounds.length} kör lejátszva</span>
-          {rounds.length > 0 && (
+          {rounds.length > 0 && onUndo && (
             <button className="btn ghost small" onClick={onUndo}>
               ↩ Utolsó kör visszavonása
             </button>
@@ -232,14 +424,16 @@ function WinnerBanner({ winner, totals, onRematch, onNew }) {
           <div className="trophy">🏆</div>
           <h2>{winner.name} nyert!</h2>
           <p>{totals[winner.id]} ponttal elérte a {TARGET}-at.</p>
-          <div className="row center">
-            <button className="btn primary" onClick={onRematch}>
-              Visszavágó (ugyanazok)
-            </button>
-            <button className="btn ghost" onClick={onNew}>
-              Új játék
-            </button>
-          </div>
+          {onRematch && (
+            <div className="row center">
+              <button className="btn primary" onClick={onRematch}>
+                Visszavágó (ugyanazok)
+              </button>
+              <button className="btn ghost" onClick={onNew}>
+                Új játék
+              </button>
+            </div>
+          )}
         </>
       )}
     </section>
@@ -248,8 +442,9 @@ function WinnerBanner({ winner, totals, onRematch, onNew }) {
 
 function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
   const [entries, setEntries] = useState(() =>
-    Object.fromEntries(players.map((p) => [p.id, { chips: [], draft: '' }]))
+    Object.fromEntries(players.map((p) => [p.id, { chips: [], draft: '', mode }]))
   )
+  const [doubleId, setDoubleId] = useState(null)
   const refs = useRef({})
 
   const upd = (id, f) => setEntries((e) => ({ ...e, [id]: { ...e[id], ...f(e[id]) } }))
@@ -257,9 +452,26 @@ function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
     const n = parseInt(s, 10)
     return Number.isFinite(n) ? n : 0
   }
-  const valueOf = (id) => {
+  const rawOf = (id) => {
     const e = entries[id]
-    return mode === 'total' ? num(e.draft) : e.chips.reduce((a, b) => a + b, 0) + num(e.draft)
+    return e.mode === 'total' ? num(e.draft) : e.chips.reduce((a, b) => a + b, 0) + num(e.draft)
+  }
+  const valueOf = (id) => (doubleId === id && entries[id].mode === 'sum' ? rawOf(id) * 2 : rawOf(id))
+
+  const setPlayerMode = (id, m) => {
+    upd(id, () => ({ mode: m }))
+    if (m === 'total' && doubleId === id) setDoubleId(null)
+  }
+
+  const setAll = (m) => {
+    setMode(m)
+    setEntries((e) => Object.fromEntries(Object.entries(e).map(([id, v]) => [id, { ...v, mode: m }])))
+    if (m === 'total') setDoubleId(null)
+  }
+
+  const addChip = (id) => {
+    const n = num(entries[id].draft)
+    upd(id, (cur) => ({ chips: [...cur.chips, n], draft: '' }))
   }
 
   const focusNext = (idx) => {
@@ -270,12 +482,8 @@ function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
   const onKey = (e, p, idx) => {
     if (e.key === 'Enter') {
       e.preventDefault()
-      if (mode === 'sum' && entries[p.id].draft.trim() !== '') {
-        const n = num(entries[p.id].draft)
-        upd(p.id, (cur) => ({ chips: [...cur.chips, n], draft: '' }))
-      } else {
-        focusNext(idx)
-      }
+      if (entries[p.id].mode === 'sum' && entries[p.id].draft.trim() !== '') addChip(p.id)
+      else focusNext(idx)
     }
   }
 
@@ -286,36 +494,54 @@ function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
     onSubmit(scores)
   }
 
+  const allMode = players.every((p) => entries[p.id].mode === 'total')
+    ? 'total'
+    : players.every((p) => entries[p.id].mode === 'sum')
+      ? 'sum'
+      : null
+
   return (
     <form className="card" onSubmit={submit}>
       <div className="card-head">
         <h2>{roundNo}. kör</h2>
-        <div className="seg">
-          <button type="button" className={mode === 'total' ? 'on' : ''} onClick={() => setMode('total')}>
+        <div className="seg" title="Mindenkinek egyszerre">
+          <button type="button" className={allMode === 'total' ? 'on' : ''} onClick={() => setAll('total')}>
             Összeg
           </button>
-          <button type="button" className={mode === 'sum' ? 'on' : ''} onClick={() => setMode('sum')}>
+          <button type="button" className={allMode === 'sum' ? 'on' : ''} onClick={() => setAll('sum')}>
             Összeadás
           </button>
         </div>
       </div>
       <p className="hint">
-        {mode === 'total'
-          ? 'Írd be a játékosok körönkénti összpontszámát.'
-          : 'Írd be egyesével a pontokat, Enter-rel adod hozzá – az összeg automatikus.'}
+        Játékosonként választhatod, hogy összeget írsz be, vagy egyesével összeadod a pontokat (Enter = hozzáad). Az
+        összeadásnál egy játékosra, egyszer jelölhető 2×.
       </p>
 
       <div className="entries">
         {players.map((p, idx) => {
           const e = entries[p.id]
+          const isSum = e.mode === 'sum'
+          const isDouble = doubleId === p.id && isSum
+          const doubleTaken = doubleId !== null && doubleId !== p.id
           return (
-            <div className="entry" key={p.id} style={{ '--c': p.color }}>
-              <div className="entry-name">
-                <span className="dot" />
-                {p.name}
+            <div className={`entry ${isDouble ? 'doubled' : ''}`} key={p.id} style={{ '--c': p.color }}>
+              <div className="entry-head">
+                <div className="entry-name">
+                  <span className="dot" />
+                  {p.name}
+                </div>
+                <div className="seg mini-seg">
+                  <button type="button" className={!isSum ? 'on' : ''} onClick={() => setPlayerMode(p.id, 'total')}>
+                    Összeg
+                  </button>
+                  <button type="button" className={isSum ? 'on' : ''} onClick={() => setPlayerMode(p.id, 'sum')}>
+                    Összeadás
+                  </button>
+                </div>
               </div>
               <div className="entry-input">
-                {mode === 'sum' && e.chips.length > 0 && (
+                {isSum && e.chips.length > 0 && (
                   <div className="added">
                     {e.chips.map((c, i) => (
                       <button
@@ -336,26 +562,39 @@ function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
                     className="input num"
                     type="number"
                     inputMode="numeric"
-                    placeholder={mode === 'total' ? 'Pont' : '+ pont'}
+                    placeholder={isSum ? '+ pont' : 'Pont'}
                     value={e.draft}
                     onChange={(ev) => upd(p.id, () => ({ draft: ev.target.value }))}
                     onKeyDown={(ev) => onKey(ev, p, idx)}
                   />
-                  {mode === 'sum' && (
-                    <button
-                      type="button"
-                      className="btn icon"
-                      disabled={e.draft.trim() === ''}
-                      onClick={() => {
-                        const n = num(e.draft)
-                        upd(p.id, (cur) => ({ chips: [...cur.chips, n], draft: '' }))
-                        refs.current[p.id]?.focus()
-                      }}
-                    >
-                      +
-                    </button>
+                  {isSum && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn icon"
+                        disabled={e.draft.trim() === ''}
+                        onClick={() => {
+                          addChip(p.id)
+                          refs.current[p.id]?.focus()
+                        }}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn x2 ${isDouble ? 'on' : ''}`}
+                        disabled={doubleTaken}
+                        title={doubleTaken ? 'Ebben a körben már valaki használta a 2×-t' : 'Duplázó (2×)'}
+                        onClick={() => setDoubleId(isDouble ? null : p.id)}
+                      >
+                        2×
+                      </button>
+                      <div className="sum">
+                        = {isDouble ? `${rawOf(p.id)}×2 = ` : ''}
+                        {valueOf(p.id)}
+                      </div>
+                    </>
                   )}
-                  {mode === 'sum' && <div className="sum">= {valueOf(p.id)}</div>}
                 </div>
               </div>
             </div>
@@ -396,9 +635,11 @@ function History({ players, rounds, onDelete }) {
                   <td key={p.id}>{r[p.id] || 0}</td>
                 ))}
                 <td>
-                  <button className="del" title="Kör törlése" onClick={() => onDelete(i)}>
-                    ×
-                  </button>
+                  {onDelete && (
+                    <button className="del" title="Kör törlése" onClick={() => onDelete(i)}>
+                      ×
+                    </button>
+                  )}
                 </td>
               </tr>
             ))}
@@ -426,7 +667,7 @@ function ScoreTable({ players, totals, rounds, winner, onUndo, onDelete }) {
     <section className="card">
       <div className="card-head">
         <h2>Pontlap</h2>
-        {rounds.length > 0 && (
+        {rounds.length > 0 && onUndo && (
           <button className="btn ghost small" onClick={onUndo}>
             ↩ Utolsó kör visszavonása
           </button>
@@ -456,9 +697,11 @@ function ScoreTable({ players, totals, rounds, winner, onUndo, onDelete }) {
                   </td>
                 ))}
                 <td>
-                  <button className="del" title="Kör törlése" onClick={() => onDelete(i)}>
-                    ×
-                  </button>
+                  {onDelete && (
+                    <button className="del" title="Kör törlése" onClick={() => onDelete(i)}>
+                      ×
+                    </button>
+                  )}
                 </td>
               </tr>
             ))}

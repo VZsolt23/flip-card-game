@@ -1,9 +1,22 @@
 [build]
   command = "yarn build"
   publish = "dist"
+  functions = "netlify/functions"
 
 [build.environment]
   NODE_VERSION = "20"
+
+[[redirects]]
+  from = "/api/session"
+  to = "/.netlify/functions/session"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/session/*"
+  to = "/.netlify/functions/session/:splat"
+  status = 200
+  force = true
 
 [[redirects]]
   from = "/*"
