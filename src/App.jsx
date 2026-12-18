@@ -207,8 +207,6 @@ export default function App() {
             <RoundEntry
               key={rounds.length}
               players={players}
-              mode={mode}
-              setMode={(m) => patch({ mode: m })}
               roundNo={rounds.length + 1}
               onSubmit={(scores) => patch({ rounds: [...rounds, scores] })}
             />
@@ -440,162 +438,115 @@ function WinnerBanner({ winner, totals, onRematch, onNew }) {
   )
 }
 
-function RoundEntry({ players, mode, setMode, roundNo, onSubmit }) {
+const NUMBERS = Array.from({ length: 13 }, (_, i) => i)
+const MODS = ['+2', '+4', '+6', '+8', '+10']
+const FLIP7_BONUS = 15
+
+function scoreOf(e) {
+  if (e.bust) return { total: 0, base: 0, bonus: 0, flip7: false }
+  const sum = e.nums.reduce((a, b) => a + b, 0)
+  const base = e.mods.includes('x2') ? sum * 2 : sum
+  const plus = e.mods.filter((m) => m !== 'x2').reduce((a, m) => a + parseInt(m, 10), 0)
+  const flip7 = e.nums.length >= 7
+  return { total: base + plus + (flip7 ? FLIP7_BONUS : 0), base, bonus: plus, flip7 }
+}
+
+function RoundEntry({ players, roundNo, onSubmit }) {
   const [entries, setEntries] = useState(() =>
-    Object.fromEntries(players.map((p) => [p.id, { chips: [], draft: '', mode }]))
+    Object.fromEntries(players.map((p) => [p.id, { nums: [], mods: [], bust: false }]))
   )
-  const [doubleId, setDoubleId] = useState(null)
-  const refs = useRef({})
 
-  const upd = (id, f) => setEntries((e) => ({ ...e, [id]: { ...e[id], ...f(e[id]) } }))
-  const num = (s) => {
-    const n = parseInt(s, 10)
-    return Number.isFinite(n) ? n : 0
-  }
-  const rawOf = (id) => {
-    const e = entries[id]
-    return e.mode === 'total' ? num(e.draft) : e.chips.reduce((a, b) => a + b, 0) + num(e.draft)
-  }
-  const valueOf = (id) => (doubleId === id && entries[id].mode === 'sum' ? rawOf(id) * 2 : rawOf(id))
+  const upd = (id, f) => setEntries((all) => ({ ...all, [id]: { ...all[id], ...f(all[id]) } }))
+  const toggle = (arr, v) => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
 
-  const setPlayerMode = (id, m) => {
-    upd(id, () => ({ mode: m }))
-    if (m === 'total' && doubleId === id) setDoubleId(null)
-  }
-
-  const setAll = (m) => {
-    setMode(m)
-    setEntries((e) => Object.fromEntries(Object.entries(e).map(([id, v]) => [id, { ...v, mode: m }])))
-    if (m === 'total') setDoubleId(null)
-  }
-
-  const addChip = (id) => {
-    const n = num(entries[id].draft)
-    upd(id, (cur) => ({ chips: [...cur.chips, n], draft: '' }))
-  }
-
-  const focusNext = (idx) => {
-    const next = players[idx + 1]
-    if (next) refs.current[next.id]?.focus()
-  }
-
-  const onKey = (e, p, idx) => {
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      if (entries[p.id].mode === 'sum' && entries[p.id].draft.trim() !== '') addChip(p.id)
-      else focusNext(idx)
-    }
-  }
+  // Minden módosító kártyából csak 1 db van a pakliban → körönként 1 játékosé lehet.
+  const modOwner = {}
+  players.forEach((p) => entries[p.id].mods.forEach((m) => (modOwner[m] = p.id)))
 
   const submit = (e) => {
     e.preventDefault()
     const scores = {}
-    players.forEach((p) => (scores[p.id] = valueOf(p.id)))
+    players.forEach((p) => (scores[p.id] = scoreOf(entries[p.id]).total))
     onSubmit(scores)
   }
-
-  const allMode = players.every((p) => entries[p.id].mode === 'total')
-    ? 'total'
-    : players.every((p) => entries[p.id].mode === 'sum')
-      ? 'sum'
-      : null
 
   return (
     <form className="card" onSubmit={submit}>
       <div className="card-head">
         <h2>{roundNo}. kör</h2>
-        <div className="seg" title="Mindenkinek egyszerre">
-          <button type="button" className={allMode === 'total' ? 'on' : ''} onClick={() => setAll('total')}>
-            Összeg
-          </button>
-          <button type="button" className={allMode === 'sum' ? 'on' : ''} onClick={() => setAll('sum')}>
-            Összeadás
-          </button>
-        </div>
+        <span className="muted">Jelöld a játékosok kártyáit – a pont automatikus</span>
       </div>
-      <p className="hint">
-        Játékosonként választhatod, hogy összeget írsz be, vagy egyesével összeadod a pontokat (Enter = hozzáad). Az
-        összeadásnál egy játékosra, egyszer jelölhető 2×.
-      </p>
 
       <div className="entries">
-        {players.map((p, idx) => {
+        {players.map((p) => {
           const e = entries[p.id]
-          const isSum = e.mode === 'sum'
-          const isDouble = doubleId === p.id && isSum
-          const doubleTaken = doubleId !== null && doubleId !== p.id
+          const sc = scoreOf(e)
+          const full = e.nums.length >= 7
           return (
-            <div className={`entry ${isDouble ? 'doubled' : ''}`} key={p.id} style={{ '--c': p.color }}>
+            <div className={`entry ${e.bust ? 'bust' : ''} ${sc.flip7 ? 'flip7' : ''}`} key={p.id} style={{ '--c': p.color }}>
               <div className="entry-head">
                 <div className="entry-name">
                   <span className="dot" />
                   {p.name}
                 </div>
-                <div className="seg mini-seg">
-                  <button type="button" className={!isSum ? 'on' : ''} onClick={() => setPlayerMode(p.id, 'total')}>
-                    Összeg
-                  </button>
-                  <button type="button" className={isSum ? 'on' : ''} onClick={() => setPlayerMode(p.id, 'sum')}>
-                    Összeadás
-                  </button>
+                <div className="entry-score">
+                  {sc.flip7 && <span className="badge gold">FLIP 7 +{FLIP7_BONUS}</span>}
+                  {e.bust && <span className="badge red">BUST</span>}
+                  <strong>{sc.total}</strong>
                 </div>
               </div>
-              <div className="entry-input">
-                {isSum && e.chips.length > 0 && (
-                  <div className="added">
-                    {e.chips.map((c, i) => (
-                      <button
-                        type="button"
-                        key={i}
-                        className="mini"
-                        title="Eltávolítás"
-                        onClick={() => upd(p.id, (cur) => ({ chips: cur.chips.filter((_, k) => k !== i) }))}
-                      >
-                        {c}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <div className="row tight">
-                  <input
-                    ref={(el) => (refs.current[p.id] = el)}
-                    className="input num"
-                    type="number"
-                    inputMode="numeric"
-                    placeholder={isSum ? '+ pont' : 'Pont'}
-                    value={e.draft}
-                    onChange={(ev) => upd(p.id, () => ({ draft: ev.target.value }))}
-                    onKeyDown={(ev) => onKey(ev, p, idx)}
-                  />
-                  {isSum && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn icon"
-                        disabled={e.draft.trim() === ''}
-                        onClick={() => {
-                          addChip(p.id)
-                          refs.current[p.id]?.focus()
-                        }}
-                      >
-                        +
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn x2 ${isDouble ? 'on' : ''}`}
-                        disabled={doubleTaken}
-                        title={doubleTaken ? 'Ebben a körben már valaki használta a 2×-t' : 'Duplázó (2×)'}
-                        onClick={() => setDoubleId(isDouble ? null : p.id)}
-                      >
-                        2×
-                      </button>
-                      <div className="sum">
-                        = {isDouble ? `${rawOf(p.id)}×2 = ` : ''}
-                        {valueOf(p.id)}
-                      </div>
-                    </>
-                  )}
-                </div>
+
+              <div className="cards">
+                {NUMBERS.map((n) => (
+                  <button
+                    type="button"
+                    key={n}
+                    className={`card-btn ${e.nums.includes(n) ? 'on' : ''}`}
+                    disabled={e.bust || (full && !e.nums.includes(n))}
+                    onClick={() => upd(p.id, (cur) => ({ nums: toggle(cur.nums, n) }))}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+
+              <div className="cards mods">
+                {MODS.map((m) => {
+                  const taken = modOwner[m] && modOwner[m] !== p.id
+                  return (
+                    <button
+                      type="button"
+                      key={m}
+                      className={`card-btn mod ${e.mods.includes(m) ? 'on' : ''}`}
+                      disabled={e.bust || taken}
+                      title={taken ? 'Ezt a kártyát már más kapta ebben a körben' : ''}
+                      onClick={() => upd(p.id, (cur) => ({ mods: toggle(cur.mods, m) }))}
+                    >
+                      {m}
+                    </button>
+                  )
+                })}
+                {(() => {
+                  const taken = modOwner['x2'] && modOwner['x2'] !== p.id
+                  return (
+                    <button
+                      type="button"
+                      className={`card-btn mod x2 ${e.mods.includes('x2') ? 'on' : ''}`}
+                      disabled={e.bust || taken}
+                      title={taken ? 'A ×2 kártyát már más kapta ebben a körben' : ''}
+                      onClick={() => upd(p.id, (cur) => ({ mods: toggle(cur.mods, 'x2') }))}
+                    >
+                      ×2
+                    </button>
+                  )
+                })()}
+                <button
+                  type="button"
+                  className={`card-btn bust-btn ${e.bust ? 'on' : ''}`}
+                  onClick={() => upd(p.id, (cur) => ({ bust: !cur.bust }))}
+                >
+                  Bust
+                </button>
               </div>
             </div>
           )
